@@ -14079,11 +14079,16 @@ int main(int argc, char** argv) {
                     if (valid) {
                         disk_chosen = true;
                         ++disk_hits;
+                        const strata::core::ConversationDiskReadStats rs =
+                            strata::core::conversation_disk_read_stats();
                         std::fprintf(stderr, "strata serve: conversation disk: read %s %zu stages in %.1f ms; hit %lld "
-                                             "tokens records=%zu bytes=%llu hits=%llu misses=%llu\n",
+                                             "tokens records=%zu bytes=%llu hits=%llu misses=%llu | read %.0f MB in "
+                                             "%llu chunks, io %.1f ms, checksum %.1f ms\n",
                                      dmatch.name.c_str(), record.stages.size(), read_ms, (long long) dmatch.tokens,
                                      disk.records(), (unsigned long long) disk.bytes(),
-                                     (unsigned long long) disk_hits, (unsigned long long) disk_misses);
+                                     (unsigned long long) disk_hits, (unsigned long long) disk_misses,
+                                     rs.bytes / 1048576.0, (unsigned long long) rs.chunks, rs.io_ns / 1e6,
+                                     rs.hash_ns / 1e6);
                     } else {
                         std::fprintf(stderr, "strata serve: conversation disk: skip invalid state in %s (%s)\n",
                                      dmatch.name.c_str(), derr.c_str());
@@ -14127,6 +14132,22 @@ int main(int argc, char** argv) {
                 }
             }
             if (incoming) slot_source = -1;
+            // Every tier's offer for this prompt, which one the request took, and what the disk lookup
+            // rejected: a full prefill is then visible as reuse 0, and the rest says what came closest.
+            const int64_t slot_offer = slot_source >= 0 ? slot_tokens : 0;
+            const int64_t disk_offer = disk_hit ? dmatch.tokens : 0;
+            const int64_t cache_reuse = std::max({resume, parked.tokens, slot_offer, disk_offer});
+            std::fprintf(stderr, "strata cache: prompt %lld | live %lld, ram %lld, slot %lld, disk %lld -> reuse %lld, "
+                                 "prefill %lld | ram images=%zu bytes=%zu longest=%lld | disk entries=%zu "
+                                 "cvec-skipped=%zu state-skipped=%zu records=%zu; nearest %s covers %lld, offers %lld, "
+                                 "diverges at %lld\n",
+                         (long long) n, (long long) resume, (long long) parked.tokens, (long long) slot_offer,
+                         (long long) disk_offer, (long long) cache_reuse, (long long) (n - cache_reuse),
+                         conversations.size(), conversations.bytes(), (long long) conversations.longest_tokens(),
+                         dmatch.entries, dmatch.skipped_cvec, dmatch.skipped_state, disk.records(),
+                         dmatch.probe_name.empty() ? "(none)" : dmatch.probe_name.c_str(),
+                         (long long) dmatch.probe_cover, (long long) dmatch.probe_tokens,
+                         (long long) dmatch.probe_diverge);
             if (disk_lookup && !disk_chosen) {
                 ++disk_misses;
                 std::fprintf(stderr, "strata serve: conversation disk: miss (ram_resume=%lld) in %.1f ms; hits=%llu misses=%llu "

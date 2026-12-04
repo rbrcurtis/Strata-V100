@@ -38,6 +38,8 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
+#include <chrono>
+#include <fcntl.h>
 #include <climits>
 #include <cstdint>
 #include <cstdio>
@@ -114,6 +116,34 @@ struct PanelHeader {
 };
 static_assert(sizeof(PanelHeader) == kPanelHeaderBytes, "the panel header is a fixed 56 bytes");
 
+// fread requests the read path makes: 8 MiB, not 1 MiB, so a 600 MB record costs ~75 calls and the
+// drive sees long sequential requests (measured: 486 MB/s at 1 MiB, 598 at 8 MiB on a cold /mnt/D).
+constexpr uint64_t kReadChunkBytes = 8ull << 20;
+
+// The calling thread's read accounting (ConversationDiskReadStats).  Per thread: reads run on the
+// request thread, so one counter set is enough and needs no lock.
+struct ReadCounters {
+    uint64_t bytes = 0;
+    uint64_t chunks = 0;
+    uint64_t io_ns = 0;
+    uint64_t hash_ns = 0;
+};
+thread_local ReadCounters g_read_stats{};
+
+} // namespace
+
+ConversationDiskReadStats conversation_disk_read_stats() {
+    ConversationDiskReadStats out;
+    out.bytes = g_read_stats.bytes;
+    out.chunks = g_read_stats.chunks;
+    out.io_ns = g_read_stats.io_ns;
+    out.hash_ns = g_read_stats.hash_ns;
+    g_read_stats = ReadCounters{};
+    return out;
+}
+
+namespace {
+
 bool add_overflow(uint64_t& total, uint64_t extra) {
     if (extra > UINT64_MAX - total) return false;
     total += extra;
@@ -123,8 +153,15 @@ bool add_overflow(uint64_t& total, uint64_t extra) {
 bool read_exact(std::FILE* file, void* destination, uint64_t bytes) {
     uint8_t* out = static_cast<uint8_t*>(destination);
     while (bytes != 0) {
-        const size_t chunk = static_cast<size_t>(std::min<uint64_t>(bytes, 1u << 20));
-        if (std::fread(out, 1, chunk, file) != chunk) return false;
+        const size_t chunk = static_cast<size_t>(std::min<uint64_t>(bytes, kReadChunkBytes));
+        const auto started = std::chrono::steady_clock::now();
+        const size_t got = std::fread(out, 1, chunk, file);
+        g_read_stats.io_ns +=
+            (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started)
+                .count();
+        g_read_stats.bytes += got;
+        ++g_read_stats.chunks;
+        if (got != chunk) return false;
         out += chunk;
         bytes -= chunk;
     }
@@ -1478,15 +1515,31 @@ bool ConversationDiskStore::best(const std::vector<int32_t>& ids,
                                  const std::vector<ConversationImageKey>& images, bool cvec,
                                  ConversationDiskMatch& match) const {
     const Entry* chosen = nullptr;
+    const Entry* probe = nullptr;
     int64_t chosen_tokens = 0;
+    int64_t probe_tokens = -1;
     for (const auto& entry : entries_) {
-        if (entry.cvec != cvec) continue;
+        ++match.entries;
+        if (entry.cvec != cvec) {
+            ++match.skipped_cvec;
+            continue;
+        }
         for (size_t i = 0; i < entry.points.size(); ++i) {
             // A point whose running state is nowhere cannot resume a restore: offering it would make
             // the caller read the record only to discard the whole chain.
-            if (i < entry.point_states.size() && !entry.point_states[i]) continue;
+            if (i < entry.point_states.size() && !entry.point_states[i]) {
+                ++match.skipped_state;
+                continue;
+            }
             const ConversationCheckpoint& point = entry.points[i];
             const int64_t tokens = conversation_prefix(point, ids, images);
+            // The probe is the record whose stored content reaches furthest into this prompt: it
+            // answers "where did this conversation leave the cache" when nothing covers it.
+            if (tokens > probe_tokens || (tokens == probe_tokens && probe != nullptr &&
+                                          entry.cover > probe->cover)) {
+                probe = &entry;
+                probe_tokens = tokens;
+            }
             const bool longer = tokens > chosen_tokens;
             // An equal-length tie prefers the SMALLER record: a 24k system-prompt record reads back
             // far less than the 80k conversation that contains the same prefix, for the same answer.
@@ -1498,6 +1551,17 @@ bool ConversationDiskStore::best(const std::vector<int32_t>& ids,
                 chosen = &entry;
             }
         }
+    }
+    if (probe == nullptr)
+        for (const auto& entry : entries_)
+            if (probe == nullptr || entry.cover > probe->cover) probe = &entry;
+    if (probe != nullptr) {
+        match.probe_name = probe->name;
+        match.probe_cover = (int64_t) probe->cover;
+        match.probe_tokens = probe_tokens > 0 ? probe_tokens : 0;
+        match.probe_diverge = match.probe_tokens;
+        if (match.probe_tokens == 0 && !probe->points.empty())
+            match.probe_diverge = conversation_common_prefix(probe->points.front(), ids, images);
     }
     if (chosen == nullptr || chosen_tokens <= 0) return false;
     match.name = chosen->name;
@@ -2582,6 +2646,8 @@ static bool state_open(const std::filesystem::path& chain_path, const Conversati
                        bool create, StateFile& out, std::string& error) {
     const std::filesystem::path path = state_path_of_chain(chain_path);
     out.file = std::fopen(path.string().c_str(), "r+b");
+    // A read walks this sidecar's slots in file order; the same sequential hint as the chain file.
+    if (out.file != nullptr) (void) posix_fadvise(fileno(out.file), 0, 0, POSIX_FADV_SEQUENTIAL);
     if (out.file == nullptr && create && sizes != nullptr) {
         // A fresh sidecar through a temporary file: a reader never sees a half-written header.
         std::FILE* fresh = std::fopen((path.string() + ".tmp").c_str(), "wb");
@@ -3135,6 +3201,9 @@ ConversationDiskStatus ConversationDiskStore::read_chain_impl(const std::filesys
         error = "cannot open " + path.string();
         return ConversationDiskStatus::failed;
     }
+    // The panels are read front to back in one pass: ask the kernel for its widest readahead and
+    // start it now, instead of faulting 8 MiB at a time with nothing queued ahead.
+    (void) posix_fadvise(fileno(file), 0, 0, POSIX_FADV_SEQUENTIAL | POSIX_FADV_WILLNEED);
     auto bad = [&](const char* why) {
         std::fclose(file);
         error = std::string("corrupt conversation record: ") + why;
@@ -3435,8 +3504,12 @@ ConversationDiskStatus ConversationDiskStore::read_chain_impl(const std::filesys
         uint64_t checksum = conversation_disk_checksum_seed;
         auto read_checksummed = [&](void* dst, uint64_t bytes) -> bool {
             if (!read_exact(file, dst, bytes)) return false;
+            const auto started = std::chrono::steady_clock::now();
             checksum = conversation_disk_checksum(static_cast<const uint8_t*>(dst),
                                                   static_cast<size_t>(bytes), checksum);
+            g_read_stats.hash_ns +=
+                (uint64_t) std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - started)
+                    .count();
             return true;
         };
         size_t li = 0;

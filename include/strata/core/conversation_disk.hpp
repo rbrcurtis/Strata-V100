@@ -92,6 +92,16 @@ struct ConversationDiskMatch {
     std::string name;
     int64_t tokens = 0;
     int64_t prefix_tokens = 0;
+    // What the lookup examined, so a caller can say why a prompt was not covered instead of only that
+    // it was not.  Filled whether or not a record was chosen; the probe is the record whose stored
+    // content matched the longest part of the prompt.
+    std::string probe_name;
+    int64_t probe_cover = 0;    // the probe record's coverage, in tokens
+    int64_t probe_tokens = 0;   // the longest point prefix it offered this prompt
+    int64_t probe_diverge = 0;  // first prompt token outside the probe's stored content
+    size_t entries = 0;         // entries examined
+    size_t skipped_cvec = 0;    // entries skipped for a different cvec flag
+    size_t skipped_state = 0;   // points skipped for a missing running state
 };
 
 enum class ConversationDiskStatus {
@@ -102,6 +112,18 @@ enum class ConversationDiskStatus {
     disabled,  // the store has no byte budget
     failed,    // an I/O or allocation error; the caller may retry
 };
+
+// What one chain read cost: the bytes that crossed fread, how many calls carried them, and how long
+// the I/O and the per-panel payload checksums took.  A record read is seconds of work at startup and
+// the split between the two says whether the disk or the checksum is the wall.
+struct ConversationDiskReadStats {
+    uint64_t bytes = 0;
+    uint64_t chunks = 0;
+    uint64_t io_ns = 0;    ///< ns inside fread
+    uint64_t hash_ns = 0;  ///< ns inside the payload checksums
+};
+// Takes and clears the calling thread's read accounting (see ConversationDiskReadStats).
+ConversationDiskReadStats conversation_disk_read_stats();
 
 struct ConversationDiskOptions {
     std::filesystem::path directory;   // the store root; open() creates it
