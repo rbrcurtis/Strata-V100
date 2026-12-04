@@ -67,8 +67,34 @@ struct ModelGeometry {
     constexpr int64_t n_gdn_layers() const { return n_layers - n_qsa_layers(); }
 };
 
-/// The shape the kernels are compiled for.  A kernel that fixes a dimension at compile time asserts it here.
+/// Qwen4-35B-A3B (unsloth/Qwen4-35B-A3B-GGUF): 40 trunk layers + 1 in-file MTP block, 3B active of 35B.
+/// Its own shape wherever a kernel pins a number, so it is a separate build (-DSTRATA_GEOMETRY_QWEN4_35B_A3B).
+inline constexpr ModelGeometry kQwen4_35B_A3BGeometry{
+    .n_embd = 2048,
+    .n_layers = 40,
+    .n_vocab = 248320,
+    .ssm_k_heads = 16,
+    .ssm_v_heads = 32,
+    .ssm_conv_channels = 8192,
+    .ssm_value_dim = 4096,
+    .n_head = 16,
+    .hc_lr = 256,
+    .n_expert = 256,
+    .n_expert_used = 8,
+    .n_ff = 512,
+    .n_ff_shexp = 512,
+    .n_mtp_layers = 1,
+};
+
+/// The shape the kernels are compiled for.  A kernel that fixes a dimension at compile time asserts it here, and
+/// `compiled_geometry_mismatch` refuses a model file of any other shape.
+#if defined(STRATA_GEOMETRY_QWEN4_35B_A3B)
+inline constexpr ModelGeometry kCompiledGeometry = kQwen4_35B_A3BGeometry;
+inline constexpr bool kCompiledGeometryIsFlashNext = false;
+#else
 inline constexpr ModelGeometry kCompiledGeometry{};
+inline constexpr bool kCompiledGeometryIsFlashNext = true;
+#endif
 
 /// True for the full-attention layers.  `docs/semantics.md` gives this twice over - `full_attention_interval
 /// = 4` and an explicit `attention.compress_ratios` array - and `read_geometry` checks that the two agree.

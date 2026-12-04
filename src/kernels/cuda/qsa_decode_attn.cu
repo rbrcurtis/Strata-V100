@@ -22,9 +22,10 @@
 namespace strata::kernels {
 namespace {
 
-constexpr int HD = 256;          // head_dim
-constexpr int G = 12;            // query heads per KV head (24 / 2)
+constexpr int HD = (int) strata::core::kCompiledGeometry.head_dim;
+constexpr int G = (int) (strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv);
 static_assert(HD == strata::core::kCompiledGeometry.head_dim && G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv, "qsa_decode_attn is compiled for core/geometry.hpp");
+static_assert(G % 4 == 0, "a cell's query heads are read as float4s");
 constexpr int CHUNK = 64;        // cells per block
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
@@ -460,10 +461,17 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* 
         if (srow[c] < 0) continue;   // masked above, weight 0
         const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
         const float v = (float) p.v_q[srow[c] * HD + t] * sc;
-        const float4 p0 = *reinterpret_cast<const float4*>(&spt[c][0]);
-        const float4 p1 = *reinterpret_cast<const float4*>(&spt[c][4]);
-        const float4 p2 = *reinterpret_cast<const float4*>(&spt[c][8]);
-        const float pr[G] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w, p2.x, p2.y, p2.z, p2.w};
+        float pr[G];
+        {
+            const float4* pv = reinterpret_cast<const float4*>(&spt[c][0]);
+#pragma unroll
+            for (int q = 0; q < G / 4; ++q) {
+                pr[4 * q + 0] = pv[q].x;
+                pr[4 * q + 1] = pv[q].y;
+                pr[4 * q + 2] = pv[q].z;
+                pr[4 * q + 3] = pv[q].w;
+            }
+        }
 #pragma unroll
         for (int h = 0; h < G; ++h) acc[h] = fmaf(pr[h], v, acc[h]);
     }

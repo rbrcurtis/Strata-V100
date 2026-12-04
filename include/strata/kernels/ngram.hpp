@@ -24,18 +24,21 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
+
+#include "strata/core/geometry.hpp"
 
 namespace strata::kernels {
 
 // ---- geometry, every value confirmed against the artifact (docs/gguf-metadata.txt) ----
-inline constexpr int NG_N_EMBD = 2560;          // n_embd
-inline constexpr int PLE_HEAD_DIM = 160;        // qwen4exp.embedding_length_per_layer_input
+inline constexpr int NG_N_EMBD = strata::core::kCompiledGeometry.n_embd;
+inline constexpr int PLE_HEAD_DIM = strata::core::kCompiledGeometry.n_embd / 16;   // embedding_length_per_layer_input
 inline constexpr int NGRAM_SIZE = 3;            // qwen4exp.ple.ngram_size
 inline constexpr int HEADS_PER_NGRAM = 8;       // qwen4exp.ple.heads_per_ngram
 inline constexpr int PLE_N_HEADS = (NGRAM_SIZE - 1) * HEADS_PER_NGRAM;   // 16
 inline constexpr int PLE_CONV_KERNEL = 4;       // qwen4exp.ple.conv_kernel
 inline constexpr int32_t PLE_EOS_TOKEN_ID = 248044;
-inline constexpr int NG_HC = 4;                 // hyper_connection.count
+inline constexpr int NG_HC = strata::core::kCompiledGeometry.hc;
 inline constexpr int NG_HC_DIM = NG_HC * NG_N_EMBD;                      // 10240
 inline constexpr int NG_HIST = (PLE_CONV_KERNEL - 1) * NGRAM_SIZE;       // 9
 inline constexpr int32_t TOKEN_NULL = -1;       // LLAMA_TOKEN_NULL
@@ -94,6 +97,11 @@ struct PleConsts {
     uint64_t offset[PLE_N_HEADS];
 };
 PleConsts ple_artifact_consts();
+/// The same constants as the model file declares them (`qwen4exp.ple.layer_multipliers`, `head_vocab_sizes`,
+/// `head_offsets`).  The table's own shard is usually a later one, which carries no metadata at all, so the files
+/// are tried in order and the first that declares the three arrays wins; a set of files with none of them is an
+/// error rather than a quiet fall back to the artifact's numbers, which belong to a different model.
+bool ple_consts_from_files(const std::vector<std::string>& gguf_paths, PleConsts& out, std::string& err);
 
 /// `mixed_n = (ctx[0]*m[0]) ^ (ctx[1]*m[1]) ^ ... ^ (ctx[n-1]*m[n-1])` in uint64.
 ///

@@ -131,8 +131,9 @@ std::atomic<bool> g_cpu_pool_busy{false};
 
 using Clock = std::chrono::steady_clock;
 constexpr float EPS = 1e-6f;
-constexpr int64_t N = 2560, HC = 4, D = N * HC, LR = 320, K = 10, NE = 512;
-constexpr int64_t C = 10240, ZV = 6144, HV = 48;
+constexpr core::ModelGeometry G = core::kCompiledGeometry;
+constexpr int64_t N = G.n_embd, HC = G.hc, D = N * HC, LR = G.hc_lr, K = G.n_expert_used, NE = G.n_expert;
+constexpr int64_t C = G.ssm_conv_channels, ZV = G.ssm_value_dim, HV = G.ssm_v_heads;
 // plan v0.3 P6: staging holds the largest blob of the pack (a native pack's blobs differ per layer)
 inline int64_t MAXBLOB() { return (int64_t) strata::kernels::cpu::expert_layout().max_blob; }
 // The host->device expert staging ring uses eight slots by default. The Volta WMMA path uses two groups of
@@ -1547,9 +1548,10 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         // N wide in and 640 wide in the middle; the sign vectors are looked up at the layout's own widths
         const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
         for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l)
-            if (lay.fmt[l].n_embd != N || lay.fmt[l].n_ff != 640) {
+            if (lay.fmt[l].n_embd != N || lay.fmt[l].n_ff != G.n_ff) {
                 err = "prefill: layer " + std::to_string(l) + "'s experts are " + std::to_string(lay.fmt[l].n_embd) +
-                      " x " + std::to_string(lay.fmt[l].n_ff) + ", not the artifact's 2560 x 640";
+                      " x " + std::to_string(lay.fmt[l].n_ff) + ", not the artifact's " + std::to_string(N) + " x " +
+                      std::to_string(G.n_ff);
                 return false;
             }
         // APR: the sign vectors on this device, once (hadamard_device_signs takes a mutex and, the first time per

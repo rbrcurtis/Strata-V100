@@ -3604,7 +3604,7 @@ int main(int argc, char** argv) {
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
     {
-        const strata::core::ModelGeometry g0;
+        const strata::core::ModelGeometry& g0 = strata::core::kCompiledGeometry;
         if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
             std::fprintf(stderr, "strata generate: %s\n", err.c_str());
             return 1;
@@ -4315,7 +4315,16 @@ int main(int argc, char** argv) {
             return 1;
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
-        ss.ple.consts = strata::kernels::ple_artifact_consts();
+        {
+            std::string ple_err;
+            std::vector<std::string> consts_files = o.native_shards;
+            if (std::find(consts_files.begin(), consts_files.end(), o.ple_gguf) == consts_files.end())
+                consts_files.push_back(o.ple_gguf);
+            if (!strata::kernels::ple_consts_from_files(consts_files, ss.ple.consts, ple_err)) {
+                std::fprintf(stderr, "strata generate: the PLE table's own constants: %s\n", ple_err.c_str());
+                return 1;
+            }
+        }
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;

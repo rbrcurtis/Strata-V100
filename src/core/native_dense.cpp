@@ -248,6 +248,14 @@ NativeDense::~NativeDense() {
     for (void* p : weights_) cudaFree(p);
 }
 
+namespace {
+const char* found_suffix(const std::string& name, const char* const* suffixes) {
+    for (const char* const* it = suffixes; *it != nullptr; ++it)
+        if (name.ends_with(*it)) return *it;
+    return nullptr;
+}
+}  // namespace
+
 bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
                        bool include_ple_key) {
     if (scratch_ || !weights_.empty()) { err = "native dense: already loaded"; return false; }
@@ -462,7 +470,46 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     }
             }
         }
-        if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
+        {
+            static const char* const kSuffixes[] = {
+                "attn_qkv.weight", "attn_gate.weight", "ssm_out.weight", "attn_q.weight", "attn_k.weight",
+                "attn_v.weight", "attn_output.weight", "ffn_gate_shexp.weight", "ffn_up_shexp.weight",
+                "ffn_down_shexp.weight",
+            };
+            size_t made = 0;
+            for (auto& [name, ref] : table.table_) {
+                if (ref.native_data != nullptr || !in_range(name) || ref.ne0 <= 0 || ref.ne1 <= 0 ||
+                    ref.ne0 % 32 != 0 || (uint64_t) ref.elements != (uint64_t) ref.ne0 * (uint64_t) ref.ne1 ||
+                    found_suffix(name, kSuffixes) == nullptr)
+                    continue;
+                const uint64_t nb = (uint64_t) ref.elements / 32, bytes = nb * 34;
+                void* p = nullptr;
+                if (cudaMalloc(&p, bytes) != cudaSuccess) { err = "native dense (Q8_0 from the pack) alloc " + name; return false; }
+                DevicePtr data(p);
+                if (ref.data != nullptr && ref.bytes == (uint64_t) ref.elements * 2) {
+                    strata::kernels::fused_gr_quantize_q8_0((const uint16_t*) ref.data, (uint8_t*) data.get(), (int64_t) nb, nullptr);
+                    if (cudaGetLastError() != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess) {
+                        err = "native dense (Q8_0 from the pack): quantizing " + name + " failed"; return false;
+                    }
+                } else {
+                    std::vector<uint16_t> host;
+                    if (!table.read_bf16_host(name, host, err)) return false;
+                    const std::vector<uint8_t> q8 = q8_0_of_bf16(host.data(), (uint64_t) host.size());
+                    if (cudaMemcpy(data.get(), q8.data(), bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+                        err = "native dense (Q8_0 from the pack) upload " + name; return false;
+                    }
+                }
+                max_in = (std::max)(max_in, (int) ref.ne0);
+                total += bytes;
+                allocated += alloc_bytes(bytes);
+                ++made;
+                pending.push_back(Pending{&ref, 8, bytes, std::move(data), DevicePtr{}});
+            }
+            if (made)
+                std::fprintf(stderr, "native dense: %zu bf16 projections quantized to Q8_0 for the verify read (+%.1f MiB)\n",
+                             made, (double) total / 1048576.0);
+        }
+        if (pending.empty()) return true;
         void* allocation = nullptr;
         const auto status = cudaMalloc(&allocation, strata::kernels::native_q8_1_bytes(max_in));
         DevicePtr scratch(allocation);

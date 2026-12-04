@@ -26,10 +26,10 @@
 namespace strata::kernels {
 namespace {
 
-constexpr int N = 2560;         // n_embd
-constexpr int HC = 4;           // streams
-constexpr int D = N * HC;       // 10240
-constexpr int LR = 320;         // hc_lr
+constexpr int N = (int) strata::core::kCompiledGeometry.n_embd;
+constexpr int HC = (int) strata::core::kCompiledGeometry.hc;   // streams
+constexpr int D = N * HC;
+constexpr int LR = (int) strata::core::kCompiledGeometry.hc_lr;
 // the latency-hidden norm/up (gr_norm_fast_kernel / gr_up_fast_kernel, STRATA_GR_FAST): gfx906's, built for CUDA too
 #if defined(STRATA_HIP_GFX906) || !defined(__HIPCC__)
 #define STRATA_GR_FAST_BUILD 1
@@ -466,7 +466,8 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
 template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
 __global__ void __launch_bounds__(THREADS, 4) gr_up75_kernel(GrMulti m) {
     constexpr int RPW = HC * UPM_COLS / WARPS;    // 8 rows per warp: row r = warp + WARPS i -> stream i / 2
-    static_assert(RPW == 8 && UPM_COLS == 2 * WARPS && HC == 4 && LR / 8 - 32 == 8, "geometry");
+    static_assert(strata::core::kCompiledGeometryIsFlashNext ? (RPW == 8 && UPM_COLS == 2 * WARPS && HC == 4 && LR / 8 - 32 == 8) : true,
+                  "gr_up75_kernel's tail lane holds stream chunks 32..39 of a 40-chunk hc_lr");
     __shared__ __align__(16) float lo[MAX_T][LR];
     __shared__ float g[MAX_T][HC][UPM_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -829,7 +830,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_v3_kernel(GrMulti m, const floa
 //    accumulates its chunks lane + 32 q in ascending order, as in the plain read with either tile.  Before sm_80
 //    (and on HIP) the staging is a plain copy: the same bits, only not asynchronous.
 constexpr int kHcPlain = 1, kHcSplit = 2, kHcStaged = 3;
-constexpr int H_TILE = 1280;                          // staged tile: half a stream = 160 chunks of 8, 5 per lane
+constexpr int H_TILE = N % 1280 == 0 ? 1280 : N % 1024 == 0 ? 1024 : 512;   // staged tile: a lane takes 5 (or 4) chunks of 8
 constexpr int HQ = H_TILE / 8 / 32;
 constexpr int N_HTILES = D / H_TILE;                  // 8
 static_assert(N % H_TILE == 0, "a staged tile never straddles two streams");
@@ -1215,6 +1216,7 @@ bool qfuse_hc_local() {
 // Turing: gr_up75_kernel for 3+ tokens (bitwise gr_up_multi_kernel; fused_gr_bench cold on an RTX 2080 Ti, up incl. a
 // stamp: T 3 27.3 -> 24.6 us, T 4 33.2 -> 28.7, T 6 46.6 -> 36.6); STRATA_GR_UP75=0 / 1 forces it off / on
 bool up75_on() {
+    if constexpr (!strata::core::kCompiledGeometryIsFlashNext) return false;   // its tail lane is a 40-chunk hc_lr
 #if defined(__HIPCC__)
     return false;
 #else
@@ -1519,8 +1521,10 @@ __global__ void __launch_bounds__(THREADS) gr_up_fast_kernel(GrMulti m) {
     const int t = threadIdx.x, j = t & 7, grp = t >> 3;
     const int T = m.T;
     const int d0 = blockIdx.x * UPM_COLS;
-    static_assert(LR == 40 * 8 && HC * UPM_COLS == 64 && THREADS == 256, "geometry");
-    uint4 w[2][5];
+    constexpr int CHUNKS = LR / 8;                        // 40 on Flash-Next, 32 on Qwen4-35B-A3B
+    constexpr int TAIL = CHUNKS - 32;                     // stream chunks no lane of the 32 covers
+    static_assert((CHUNKS == 32 || CHUNKS == 40) && HC * UPM_COLS == 64 && THREADS == 256, "geometry");
+    uint4 w[2][TAIL > 0 ? 5 : 4];
     float rv[2] = {0.0f, 0.0f}, wn[2] = {0.0f, 0.0f}, rsc[2] = {0.0f, 0.0f}, bo[2] = {0.0f, 0.0f}, ip[2] = {0.0f, 0.0f};
     const bool apply = j < T && m.a[j < T ? j : 0].apply;
 #pragma unroll
@@ -1529,7 +1533,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_fast_kernel(GrMulti m) {
         const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
 #pragma unroll
         for (int q = 0; q < 4; ++q) w[p][q] = __ldg(w4 + j + 8 * q);
-        w[p][4] = __ldg(w4 + 32 + j);
+        if constexpr (TAIL > 0) w[p][4] = __ldg(w4 + 32 + j);
         if (j < T) {
             const FusedGrArgs& a = m.a[j];
             rv[p] = a.R[i];
@@ -1548,7 +1552,8 @@ __global__ void __launch_bounds__(THREADS) gr_up_fast_kernel(GrMulti m) {
         for (int k = 0; k < kFusedGrMaxT; ++k) {
             if (k >= T) break;
             const float* l = lo[k];
-            const float p0 = dot8(w[p][0], l + j * 8) + dot8(w[p][4], l + (32 + j) * 8);   // old lane j
+            const float p0 = dot8(w[p][0], l + j * 8) +
+                             (TAIL > 0 ? dot8(w[p][4], l + (32 + j) * 8) : 0.0f);   // old lane j
             const float p1 = dot8(w[p][1], l + (j + 8) * 8);                               // old lane j + 8
             const float p2 = dot8(w[p][2], l + (j + 16) * 8);                              // old lane j + 16
             const float p3 = dot8(w[p][3], l + (j + 24) * 8);                              // old lane j + 24

@@ -85,6 +85,13 @@ if(STRATA_Q6K_EXPERTS)
   add_compile_definitions(STRATA_Q6K_EXPERTS=1)
 endif()
 option(STRATA_ORCA_Q4KS_MMQ "Build the GGML Q5_0 MMQ instance for OrcaRouter Q4_K_S" OFF)
+# The compiled geometry (include/strata/core/geometry.hpp): the kernels pin n_embd, the layer count, the head count and
+# the SSM widths at compile time, so a model of another shape needs its own build.  Flash-Next is the default;
+# Qwen4-35B-A3B (2048 wide, 40 trunk layers + 1 MTP, 16 heads, 256 experts, ff 512) is the second shape.
+option(STRATA_GEOMETRY_QWEN4_35B_A3B "Compile the kernels for Qwen4-35B-A3B's geometry instead of Flash-Next's" OFF)
+if(STRATA_GEOMETRY_QWEN4_35B_A3B)
+  add_compile_definitions(STRATA_GEOMETRY_QWEN4_35B_A3B=1)
+endif()
 # CUDA: the pointer-table MMQ behind STRATA_MMQ_DIRECT=1 (the prompt path's MMQ reads resident experts in their cache
 # slots through a Strata-side copy of llama.cpp's MMQ scheduler, src/prefill/moe_mmq_tab.cuh).  Off by default, like
 # the K-quant options above: the engine loads every kernel when it starts (CUDA_MODULE_LOADING=EAGER), and these nine

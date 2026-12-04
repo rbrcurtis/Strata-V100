@@ -61,6 +61,49 @@ PleConsts ple_artifact_consts() {
     return c;
 }
 
+bool ple_consts_from_files(const std::vector<std::string>& gguf_paths, PleConsts& out, std::string& err) {
+    for (const std::string& path : gguf_paths) {
+        try {
+            strata::GgufFile file(path);
+            const auto array = [&](const char* key, uint64_t* dst, int n) {
+                const strata::MetaValue* v = file.get(key);
+                if (v == nullptr) return 0;
+                if (v->type != strata::MetaType::ARRAY || (int) v->count != n || (int) v->items.size() != n) {
+                    err = path + ": " + key + " has " + std::to_string(v->count) + " entries, not " + std::to_string(n);
+                    return -1;
+                }
+                for (int i = 0; i < n; ++i) dst[i] = v->items[(size_t) i].u;
+                return 1;
+            };
+            if (file.get("qwen4exp.ple.head_offsets") == nullptr) continue;
+            PleConsts c{};
+            const int mult = array("qwen4exp.ple.layer_multipliers", c.mult, NGRAM_SIZE);
+            const int vocab = array("qwen4exp.ple.head_vocab_sizes", c.vocab, PLE_N_HEADS);
+            const int offset = array("qwen4exp.ple.head_offsets", c.offset, PLE_N_HEADS);
+            if (mult < 0 || vocab < 0 || offset < 0) return false;
+            if (mult != 1 || vocab != 1 || offset != 1) {
+                err = path + ": the PLE arrays are incomplete";
+                return false;
+            }
+            uint64_t sum = 0;
+            for (int i = 0; i < PLE_N_HEADS; ++i) {
+                if (c.offset[i] != sum) {
+                    err = path + ": qwen4exp.ple.head_offsets is not the running sum of head_vocab_sizes";
+                    return false;
+                }
+                sum += c.vocab[i];
+            }
+            out = c;
+            return true;
+        } catch (const std::exception& e) {
+            err = std::string(path) + ": " + e.what();
+            return false;
+        }
+    }
+    err = "no supplied GGUF declares qwen4exp.ple.layer_multipliers, head_vocab_sizes and head_offsets";
+    return false;
+}
+
 uint64_t ngram_mixed(const int64_t* ctx, const uint64_t* mult, int n) {
     // The first term is an ASSIGNMENT and the rest are XORed into it, which is how the source writes it
     // (`uint64_t mixed = ctx[0]*m[0]; for j=1.. mixed ^= ctx[j]*m[j];`).  Every product wraps mod 2^64,

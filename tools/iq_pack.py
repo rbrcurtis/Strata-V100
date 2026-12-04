@@ -272,12 +272,47 @@ def convert(name: str, type_name: str, raw: np.ndarray, compat_bf16: bool):
     return "2", data, len(data), rec
 
 
+
+# Qwen4's converter fuses three pairs of projections into one tensor per matmul; the engine reads them apart, so the
+# pack carries the split (BF16, extra dense.bin rows).  Each entry: the fused suffix, the two engine suffixes, and the
+# width of each part as a metadata key or a derived expression.
+FUSED = {
+    "hc_attn_down_inject.weight": ("hc_attn_down.weight", "hc_attn_inject.weight", "hyper_connection.low_rank",
+                                   "hyper_connection.count"),
+    "hc_ffn_down_inject.weight": ("hc_ffn_down.weight", "hc_ffn_inject.weight", "hyper_connection.low_rank",
+                                  "hyper_connection.count"),
+    "ssm_beta_alpha.weight": ("ssm_beta.weight", "ssm_alpha.weight", "ssm.time_step_rank", "ssm.time_step_rank"),
+    "attn_qkv_gate.weight": ("attn_qkv.weight", "attn_gate.weight", "ssm.conv_kernel*0+conv_channels",
+                             "ssm.inner_size"),
+}
+
+
+def fused_parts(meta, fused_suffix):
+    """(name_a, name_b, frames) for a fused tensor: each part is (suffix, start column, width)."""
+    if fused_suffix not in FUSED:
+        return None
+    a, b, wa, wb = FUSED[fused_suffix]
+    def width(key):
+        if key == "conv_channels":
+            return 2 * int(meta["qwen4exp.ssm.state_size"]) * int(meta["qwen4exp.ssm.group_count"]) + \
+                   int(meta["qwen4exp.ssm.inner_size"])
+        if "*0+" in key:
+            return width(key.split("+", 1)[1])
+        return int(meta["qwen4exp." + key])
+    w1, w2 = width(wa), width(wb)
+    return (a, 0, w1), (b, w1, w2)
+
 def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
     """Every non-expert tensor of the model: the floats the engine reads from the pack into dense.bin in the form it
     reads them (FORM; converted when stored otherwise, see above), quantized ones served natively from the GGUF."""
     todo, problems = [], []
+    fused_src = {}
     for name, (g, t, mm, p) in model.where.items():
         if is_expert(t.name) or t.name in NOT_IN_PACK:
+            continue
+        suffix = re.sub(r"^blk\.\d+\.", "", t.name)
+        if suffix in FUSED:
+            fused_src[t.name] = (g, t, mm, p)
             continue
         if len(t.shape) > 2:
             print("tensor %s has %d dimensions; the index holds two" % (t.name, len(t.shape)))
@@ -331,6 +366,25 @@ def index_standalone(src, out, model: Model, compat_bf16: bool = False) -> int:
             pad = (-len(data)) % ALIGN
             fo.write(b"\0" * pad)
             at += len(data) + pad
+        # ---- the fused projections, split into the tensors the engine reads (BF16)
+        meta = model.files[0].metadata
+        for name, (g, t, mm, p) in sorted(fused_src.items()):
+            parts = fused_parts(meta, re.sub(r"^blk\.\d+\.", "", name))
+            if parts is None:
+                continue
+            values = dequantize(tensor_bytes(mm, g, t), t.type_name)
+            n_embd = int(t.shape[0])
+            values = values.reshape(int(t.shape[1]), n_embd)
+            for suffix, start, width in parts:
+                part_name = re.sub(r"^blk\.(\d+)\..*$", r"blk.\1." + suffix, name)
+                data = values[start:start + width].astype(np.float32)
+                raw = (data.view(np.uint32) >> 16).astype("<u2").tobytes()
+                rows.append([part_name, "0", "4", str(at), str(len(raw)), "0", str(len(raw)), str(n_embd),
+                             str(width), "0", "0", "1"] + ["0"] * 7)
+                fo.write(raw)
+                pad = (-len(raw)) % ALIGN
+                fo.write(b"\0" * pad)
+                at += len(raw) + pad
     write_index(out, rows, src, served, 0, publish=False)
     conv = out / "conversions.json.tmp"
     conv.write_text(json.dumps({
@@ -436,7 +490,10 @@ def expert_layout(model: Model, src: pathlib.Path):
     exps = [n for n in T if n.startswith("blk.") and n.endswith("_exps.weight")]
     if not exps:
         return "the model has no expert tensors (blk.N.ffn_{gate,up,down}_exps.weight)"
-    n_layers = 1 + max(int(n.split(".")[1]) for n in exps)
+    # block_count counts the in-file MTP block: it is the draft layer's, not the trunk's, so the expert table stops
+    # where the trunk does (Qwen4-35B-A3B ships it as blk.40, whose experts are BF16)
+    n_mtp = int(model.files[0].metadata.get("qwen4exp.nextn_predict_layers", 0) or 0)
+    n_layers = 1 + max(int(n.split(".")[1]) for n in exps) - n_mtp
     n_expert = int(T["blk.0.ffn_gate_inp.weight"].shape[1])   # router rows = experts kept (pruned models ship < 512)
     if any(int(T["blk.%d.ffn_gate_inp.weight" % l].shape[1]) != n_expert for l in range(n_layers)):
         return "the routers disagree on the expert count; a per-layer pruned model cannot be packed"

@@ -725,9 +725,15 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
         {"hyper_connection.count", &core::ModelGeometry::hc, false},
         {"hyper_connection.low_rank", &core::ModelGeometry::hc_lr, false},
         {"expert_feed_forward_length", &core::ModelGeometry::n_ff, false},
+        {"nextn_predict_layers", &core::ModelGeometry::n_mtp_layers, false},
     };
     for (const Key& k : keys)
         if (!read_int(k.key, g.*k.field, k.required)) return err;
+    // block_count counts the MTP block too: Qwen4-35B-A3B ships it as the last one (blk.40, full attention, nextn.*)
+    if (g.n_mtp_layers != 0) {
+        g.n_layers -= g.n_mtp_layers;
+        if (g.n_layers <= 0) return p + "nextn_predict_layers = " + std::to_string(g.n_mtp_layers) + " leaves no trunk";
+    }
 
     int64_t value_length = g.head_dim, ff_shexp = g.n_ff;
     if (!read_int("attention.value_length", value_length, false) ||
@@ -766,9 +772,10 @@ inline std::string read_geometry(const GgufFile& f, core::ModelGeometry& g) {
     // The layer split, twice over: the interval, and a ratio per layer that is non-zero (the indexer's pooling
     // block) exactly on the full-attention layers.
     if (const MetaValue* v = f.get(p + "attention.compress_ratios")) {
-        if (v->type != MetaType::ARRAY || v->count != (uint64_t) g.n_layers || v->items.size() != v->count)
-            return p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
-                   " layers";
+        if (v->type != MetaType::ARRAY || v->count != (uint64_t) (g.n_layers + g.n_mtp_layers) ||
+            v->items.size() != v->count)
+            return p + "attention.compress_ratios must list one entry for each of the " +
+                   std::to_string(g.n_layers + g.n_mtp_layers) + " layers";
         // A list of zeros only is a converter's placeholder, not a layer split (#2396: orcarouter's
         // Qwen3.8-Flash-Next-Uncensored GGUFs carry 48 zeros; 0.1.43 never read the key): it is treated as absent
         // and the compiled pooling block is used.  A list with any non-zero entry is checked in full below.
