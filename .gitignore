@@ -62,3 +62,4 @@ build-vision-cuda12.bat
 
 /.ccache/
 /.rocm-win/
+/engine-cuda12-qwen4/
